@@ -24,12 +24,9 @@
       --modal-scrim: rgba(26, 35, 50, 0.35);
       --power-off-bg: rgba(26, 35, 50, 0.18);
       --add-btn-bg: rgba(255, 255, 255, 0.92);
-      --curve-bg: 247, 250, 252;
       --curve-grid: rgba(26, 35, 50, 0.07);
       --curve-grid-strong: rgba(26, 35, 50, 0.14);
-      --curve-axis: rgba(26, 35, 50, 0.18);
       --curve-handle: rgba(26, 35, 50, 0.55);
-      --curve-handle-ring: #ffffff;
       --seg-active-bg: #ffffff;
       --safe-top: env(safe-area-inset-top, 0px);
       --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -74,12 +71,9 @@
       --modal-scrim: rgba(0, 0, 0, 0.55);
       --power-off-bg: rgba(255, 255, 255, 0.12);
       --add-btn-bg: rgba(40, 48, 62, 0.95);
-      --curve-bg: 28, 34, 46;
       --curve-grid: rgba(255, 255, 255, 0.06);
       --curve-grid-strong: rgba(255, 255, 255, 0.12);
-      --curve-axis: rgba(255, 255, 255, 0.2);
       --curve-handle: rgba(232, 238, 246, 0.55);
-      --curve-handle-ring: #1c222e;
       --seg-active-bg: #2c3546;
     }
 
@@ -913,10 +907,6 @@
       cursor: grab;
     }
 
-    .sheet-curve canvas.is-drag {
-      cursor: grabbing;
-    }
-
     .sheet-curve-labels {
       position: relative;
       height: 1.85rem;
@@ -933,10 +923,6 @@
       transform: translateX(-50%);
       white-space: nowrap;
       transition: left 0.15s ease;
-    }
-
-    .sheet-curve-labels span.low {
-      top: 0.95rem;
     }
 
     .sheet-curve-labels .pic {

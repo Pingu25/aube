@@ -7,6 +7,7 @@
 #include <math.h>
 #include <time.h>
 #include "esp_sntp.h"
+#include "esp_timer.h"
 #include "secrets.h"
 #include "gui_gz.h"
 #include "apple_touch_icon_png.h"
@@ -14,7 +15,7 @@
 
 static const char* AP_SSID = "Aube";
 static const char* AP_PASS = "aubeaube";
-static const char* FW_VERSION = "0.6.6";
+static const char* FW_VERSION = "0.8.9";
 static const char* TZ_PARIS = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 static const char MANIFEST[] PROGMEM =
@@ -41,8 +42,10 @@ Preferences prefs;
 static const int PIN_WW = 3;
 static const int PIN_CW = 4;
 static const int PIN_LED = 8;
-static const uint16_t LEVEL_MAX = 4095;
-static const uint8_t PWM_BITS = 12;
+static const uint16_t LEVEL_MAX = 16383;
+static const uint8_t PWM_BITS = 14;
+static const uint16_t BRI_MIN = 75;
+static const uint16_t BRI_MAX = LEVEL_MAX;
 static const uint8_t MAX_ALARMS = 8;
 static const uint16_t STRIP_CCT_MIN = 3000;
 static const uint16_t STRIP_CCT_MAX = 6000;
@@ -50,7 +53,7 @@ static const uint8_t RAMP_MIN = 1;
 static const uint8_t RAMP_MAX = 30;
 static const uint8_t HOLD_MIN = 1;
 static const uint8_t HOLD_MAX = 30;
-static const float SLEW_TAU_S = 0.12f;
+static const float SLEW_TAU_S = 0.045f;
 static const uint32_t OFF_FADE_MS = 30000;
 static const uint8_t MODE_MANUAL = 0;
 static const uint8_t MODE_DAY = 1;
@@ -70,7 +73,7 @@ struct Alarm {
   uint8_t rampUp;
   uint8_t hold;
   uint8_t curve;
-  uint16_t bri;
+  float bri;
   uint16_t cct;
   bool on;
 };
@@ -79,8 +82,14 @@ static float wwLevel = 0;
 static float cwLevel = 0;
 static float wwTarget = 0;
 static float cwTarget = 0;
+static float wwDitherE1 = 0;
+static float wwDitherE2 = 0;
+static float cwDitherE1 = 0;
+static float cwDitherE2 = 0;
+static portMUX_TYPE ditherMux = portMUX_INITIALIZER_UNLOCKED;
+static esp_timer_handle_t pwmTimer = nullptr;
 static bool lampOn = false;
-static uint16_t lampBri = 459;
+static float lampBri = 1836;
 static uint16_t lampCct = 3200;
 static uint8_t lampMode = MODE_MANUAL;
 static Alarm alarms[MAX_ALARMS];
@@ -105,10 +114,11 @@ static uint32_t wifiJoinStartMs = 0;
 static const char* wifiJoinStatus = "idle";
 static bool dawnActive = false;
 static uint8_t dawnAlarmId = 0;
-static uint16_t outBri = 0;
+static float outBri = 0;
 static uint16_t outCct = 3200;
 static uint32_t lastDawnMs = 0;
-static uint32_t lastSlewMs = 0;
+static uint32_t lastOutMs = 0;
+static uint32_t lastSlewUs = 0;
 static uint32_t lastSaveMs = 0;
 static bool savePending = false;
 
@@ -130,8 +140,10 @@ uint16_t clampU16(int value, int lo, int hi) {
   return (uint16_t)value;
 }
 
-uint16_t clampLevel(int value) {
-  return clampU16(value, 0, LEVEL_MAX);
+float clampOnBri(float value) {
+  if (value < (float)BRI_MIN) return (float)BRI_MIN;
+  if (value > (float)BRI_MAX) return (float)BRI_MAX;
+  return value;
 }
 
 float kelvinToMired(float kelvin) {
@@ -142,31 +154,63 @@ float miredToKelvin(float mired) {
   return 1000000.0f / mired;
 }
 
-uint16_t levelToDuty(float level) {
-  if (level <= 0.5f) return 0;
-  uint16_t duty = (uint16_t)lroundf(level);
-  if (duty > LEVEL_MAX) duty = LEVEL_MAX;
-  return duty;
+/* Sigma-delta d'ordre 2, borné aux deux crans voisins. */
+uint16_t ditherDuty(float level, float* e1, float* e2) {
+  if (level <= 0.5f) {
+    *e1 = 0;
+    *e2 = 0;
+    return 0;
+  }
+  if (level >= (float)LEVEL_MAX) {
+    *e1 = 0;
+    *e2 = 0;
+    return LEVEL_MAX;
+  }
+  const float y = level + 2.0f * (*e1) - (*e2);
+  const uint16_t base = (uint16_t)floorf(level);
+  const uint16_t hi = (level - (float)base) < 0.0001f ? base : (uint16_t)(base + 1);
+  int duty = (int)lroundf(y);
+  if (duty < (int)base) duty = base;
+  if (duty > (int)hi) duty = hi;
+  *e2 = *e1;
+  *e1 = y - (float)duty;
+  if (*e1 > 2.0f) *e1 = 2.0f;
+  if (*e1 < -2.0f) *e1 = -2.0f;
+  return (uint16_t)duty;
 }
 
-/* Ancienne échelle 0–1000 avec gamma, gardée seulement pour migrer la mémoire. */
-uint16_t oldLevelToDuty(float level) {
-  if (level <= 0.05f) return 0;
-  const float x = fminf(1.0f, level / 1000.0f);
-  uint16_t duty = (uint16_t)lroundf(powf(x, 2.2f) * 4096.0f);
-  if (duty == 0) duty = 1;
-  if (duty > LEVEL_MAX) duty = LEVEL_MAX;
-  return duty;
+void applyDither() {
+  portENTER_CRITICAL(&ditherMux);
+  const uint16_t wwDuty = ditherDuty(wwLevel, &wwDitherE1, &wwDitherE2);
+  const uint16_t cwDuty = ditherDuty(cwLevel, &cwDitherE1, &cwDitherE2);
+  ledcWrite(PIN_WW, wwDuty);
+  ledcWrite(PIN_CW, cwDuty);
+  portEXIT_CRITICAL(&ditherMux);
 }
-
-uint16_t migrateOldBri(uint16_t oldBri, uint16_t cct);
 
 void writePwm(float ww, float cw) {
   wwLevel = ww;
   cwLevel = cw;
-  ledcWrite(PIN_WW, levelToDuty(wwLevel));
-  ledcWrite(PIN_CW, levelToDuty(cwLevel));
+  applyDither();
   digitalWrite(PIN_LED, (wwLevel > 0.5f || cwLevel > 0.5f) ? LOW : HIGH);
+}
+
+void slewOutputs() {
+  const uint32_t nowUs = micros();
+  float dt = lastSlewUs == 0 ? 0.001f : (nowUs - lastSlewUs) / 1000000.0f;
+  lastSlewUs = nowUs;
+  if (dt <= 0) return;
+  if (dt > 0.02f) dt = 0.02f;
+  const float alpha = 1.0f - expf(-dt / SLEW_TAU_S);
+  float ww = wwLevel + (wwTarget - wwLevel) * alpha;
+  float cw = cwLevel + (cwTarget - cwLevel) * alpha;
+  if (fabsf(wwTarget - ww) < 0.05f) ww = wwTarget;
+  if (fabsf(cwTarget - cw) < 0.05f) cw = cwTarget;
+  writePwm(ww, cw);
+}
+
+void onPwmTick(void*) {
+  slewOutputs();
 }
 
 void setChannelTargets(float ww, float cw) {
@@ -185,17 +229,6 @@ void mixCct(float bri, float cct, float* ww, float* cw) {
   *cw = bri * (1.0f - wwFrac);
 }
 
-uint16_t migrateOldBri(uint16_t oldBri, uint16_t cct) {
-  if (oldBri == 0) return 0;
-  float ww = 0;
-  float cw = 0;
-  mixCct((float)oldBri, (float)cct, &ww, &cw);
-  uint16_t sum = (uint16_t)(oldLevelToDuty(ww) + oldLevelToDuty(cw));
-  if (sum < 1) sum = 1;
-  if (sum > LEVEL_MAX) sum = LEVEL_MAX;
-  return sum;
-}
-
 /* Courbe de montée : 1.0 linéaire, plus haut = plus lent au début. */
 float rampProgress(float offsetMin, float rampMin, uint8_t curveTenths) {
   if (offsetMin >= 0) return 1;
@@ -212,20 +245,6 @@ float cctAtProgress(float progress, uint16_t targetCct) {
   const float target = fminf((float)STRIP_CCT_MAX, fmaxf((float)STRIP_CCT_MIN, (float)targetCct));
   const float mEnd = kelvinToMired(target);
   return miredToKelvin(mStart + progress * (mEnd - mStart));
-}
-
-void slewOutputs() {
-  const uint32_t nowMs = millis();
-  float dt = (nowMs - lastSlewMs) / 1000.0f;
-  lastSlewMs = nowMs;
-  if (dt <= 0) return;
-  if (dt > 0.05f) dt = 0.05f;
-  const float alpha = 1.0f - expf(-dt / SLEW_TAU_S);
-  float ww = wwLevel + (wwTarget - wwLevel) * alpha;
-  float cw = cwLevel + (cwTarget - cwLevel) * alpha;
-  if (fabsf(wwTarget - ww) < 0.15f) ww = wwTarget;
-  if (fabsf(cwTarget - cw) < 0.15f) cw = cwTarget;
-  writePwm(ww, cw);
 }
 
 uint8_t dayBitFromTm(int tmWday) {
@@ -255,7 +274,7 @@ void markSave() {
 
 void saveState() {
   prefs.putBool("lampOn", lampOn);
-  prefs.putUShort("lampBri", lampBri);
+  prefs.putFloat("lampBriF", lampBri);
   prefs.putUShort("lampCct", lampCct);
   prefs.putUChar("lampMode", lampMode);
   prefs.putUChar("nextId", nextAlarmId);
@@ -283,29 +302,24 @@ void saveState() {
   String json;
   serializeJson(doc, json);
   prefs.putString("alarms", json);
-  prefs.putBool("briTenth", true);
-  prefs.putBool("briPwm", true);
   savePending = false;
 }
 
 void loadDefaults() {
   alarmCount = 3;
   nextAlarmId = 4;
-  alarms[0] = {1, "Semaine", 6, 45, 0b0011111, 30, 15, 50, 1895, 3200, true};
-  alarms[1] = {2, "Week-end", 8, 30, 0b1100000, 30, 20, 50, 1010, 3500, true};
-  alarms[2] = {3, "Sport", 5, 50, 0b0001010, 20, 10, 50, 1414, 4000, false};
+  alarms[0] = {1, "Semaine", 6, 45, 0b0011111, 30, 15, 50, 7581, 3200, true};
+  alarms[1] = {2, "Week-end", 8, 30, 0b1100000, 30, 20, 50, 4041, 3500, true};
+  alarms[2] = {3, "Sport", 5, 50, 0b0001010, 20, 10, 50, 5657, 4000, false};
 }
 
 void loadState() {
   lampOn = prefs.getBool("lampOn", false);
-  lampBri = prefs.getUShort("lampBri", 459);
+  lampBri = clampOnBri(prefs.isKey("lampBriF")
+    ? prefs.getFloat("lampBriF", 1836.0f)
+    : (float)prefs.getUShort("lampBri", 1836));
   lampCct = clampU16(prefs.getUShort("lampCct", 3200), STRIP_CCT_MIN, STRIP_CCT_MAX);
   lampMode = prefs.getUChar("lampMode", MODE_MANUAL);
-  if (!prefs.getBool("modePair", false)) {
-    if (lampMode == 5) lampMode = MODE_BREATH_SLOW;
-    prefs.putUChar("lampMode", lampMode);
-    prefs.putBool("modePair", true);
-  }
   if (lampMode > MODE_BREATH_FAST) lampMode = MODE_MANUAL;
   nextAlarmId = prefs.getUChar("nextId", 1);
   offOn = prefs.getBool("offOn", false);
@@ -314,8 +328,6 @@ void loadState() {
 
   const String json = prefs.getString("alarms", "");
   if (json.isEmpty()) {
-    if (!prefs.getBool("briPwm", false)) lampBri = migrateOldBri(clampU16(lampBri, 0, 1000), lampCct);
-    else lampBri = clampLevel(lampBri);
     loadDefaults();
     saveState();
     return;
@@ -323,8 +335,8 @@ void loadState() {
 
   JsonDocument doc;
   if (deserializeJson(doc, json) || !doc.is<JsonArray>()) {
-    lampBri = clampLevel(lampBri);
     loadDefaults();
+    saveState();
     return;
   }
 
@@ -333,28 +345,8 @@ void loadState() {
     if (alarmCount >= MAX_ALARMS) break;
     Alarm& a = alarms[alarmCount++];
     a.id = o["id"] | nextAlarmId;
-    strlcpy(a.name, o["name"] | "Alarme", sizeof(a.name));
-    const char* t = o["time"] | "07:00";
-    a.hour = (uint8_t)atoi(t);
-    a.minute = (uint8_t)atoi(t + 3);
-    a.days = o["days"] | 0;
-    a.rampUp = clampU16(o["rampUp"] | 30, RAMP_MIN, RAMP_MAX);
-    a.hold = clampU16(o["hold"] | 15, HOLD_MIN, HOLD_MAX);
-    a.curve = clampU16(o["curve"] | 50, 10, 60);
-    a.bri = clampU16(o["bri"] | 1895, 1, prefs.getBool("briPwm", false) ? LEVEL_MAX : 1000);
-    if (!prefs.getBool("briTenth", false) && a.bri <= 100) a.bri = (uint16_t)(a.bri * 10);
-    a.cct = clampU16(o["cct"] | 3200, STRIP_CCT_MIN, STRIP_CCT_MAX);
-    if (!prefs.getBool("briPwm", false)) a.bri = migrateOldBri(a.bri, a.cct);
-    a.on = o["on"] | false;
+    readAlarmFields(a, o);
     if (a.id >= nextAlarmId) nextAlarmId = a.id + 1;
-  }
-  if (!prefs.getBool("briPwm", false)) {
-    lampBri = migrateOldBri(clampU16(lampBri, 0, 1000), lampCct);
-    prefs.putBool("briTenth", true);
-    prefs.putBool("briPwm", true);
-    saveState();
-  } else {
-    lampBri = clampLevel(lampBri);
   }
 }
 
@@ -368,6 +360,8 @@ void fillState(JsonDocument& doc) {
   JsonObject lamp = doc["lamp"].to<JsonObject>();
   lamp["on"] = lampOn;
   lamp["bri"] = lampBri;
+  doc["briMin"] = BRI_MIN;
+  doc["briMax"] = BRI_MAX;
   lamp["cct"] = lampCct;
   lamp["mode"] = lampMode;
   doc["dawn"] = dawnActive;
@@ -441,6 +435,21 @@ uint8_t daysFromJson(JsonArray days) {
   return mask;
 }
 
+void readAlarmFields(Alarm& a, JsonObject o) {
+  strlcpy(a.name, o["name"] | "Alarme", sizeof(a.name));
+  const char* t = o["time"] | "07:00";
+  a.hour = clampU16(atoi(t), 0, 23);
+  a.minute = clampU16(atoi(t + 3), 0, 59);
+  if (o["days"].is<JsonArray>()) a.days = daysFromJson(o["days"].as<JsonArray>());
+  else a.days = o["days"] | 0;
+  a.rampUp = clampU16(o["rampUp"] | 30, RAMP_MIN, RAMP_MAX);
+  a.hold = clampU16(o["hold"] | 15, HOLD_MIN, HOLD_MAX);
+  a.curve = clampU16(o["curve"] | 50, 10, 60);
+  a.bri = clampOnBri(o["bri"] | 7581.0f);
+  a.cct = clampU16(o["cct"] | 3200, STRIP_CCT_MIN, STRIP_CCT_MAX);
+  a.on = o["on"] | false;
+}
+
 void applyAlarmsJson(JsonArray arr) {
   alarmCount = 0;
   for (JsonObject o : arr) {
@@ -448,20 +457,8 @@ void applyAlarmsJson(JsonArray arr) {
     Alarm& a = alarms[alarmCount++];
     a.id = o["id"] | nextAlarmId++;
     if (a.id >= nextAlarmId) nextAlarmId = a.id + 1;
-    strlcpy(a.name, o["name"] | "Alarme", sizeof(a.name));
-    const char* t = o["time"] | "07:00";
-    a.hour = clampU16(atoi(t), 0, 23);
-    a.minute = clampU16(atoi(t + 3), 0, 59);
-    if (o["days"].is<JsonArray>()) a.days = daysFromJson(o["days"].as<JsonArray>());
-    else a.days = o["days"] | 0;
-    a.rampUp = clampU16(o["rampUp"] | 30, RAMP_MIN, RAMP_MAX);
-    a.hold = clampU16(o["hold"] | 15, HOLD_MIN, HOLD_MAX);
-    a.curve = clampU16(o["curve"] | 50, 10, 60);
-    a.bri = clampU16(o["bri"] | 1895, 1, LEVEL_MAX);
-    a.cct = clampU16(o["cct"] | 3200, STRIP_CCT_MIN, STRIP_CCT_MAX);
-    a.on = o["on"] | false;
+    readAlarmFields(a, o);
   }
-  prefs.putBool("briTenth", true);
   markSave();
 }
 
@@ -475,18 +472,18 @@ void applyOffJson(JsonDocument& doc) {
 
 void applyModePreset() {
   if (lampMode == MODE_DAY) {
-    lampBri = LEVEL_MAX;
+    lampBri = BRI_MAX;
     lampCct = 5200;
   } else if (lampMode == MODE_NIGHT) {
-    lampBri = 205;
+    lampBri = 820;
     lampCct = 3000;
   } else if (lampMode == MODE_READ) {
-    lampBri = 2048;
+    lampBri = 8194;
     lampCct = 4000;
   }
 }
 
-void setManualLamp(bool on, uint16_t bri, uint16_t cct, uint8_t mode) {
+void setManualLamp(bool on, float bri, uint16_t cct, uint8_t mode) {
   lampOn = on;
   if (on) {
     forceOff = false;
@@ -496,7 +493,7 @@ void setManualLamp(bool on, uint16_t bri, uint16_t cct, uint8_t mode) {
   if (lampMode == MODE_DAY || lampMode == MODE_NIGHT || lampMode == MODE_READ) {
     applyModePreset();
   } else if (lampMode == MODE_MANUAL) {
-    lampBri = clampLevel(bri);
+    lampBri = clampOnBri(bri);
     lampCct = clampU16(cct, STRIP_CCT_MIN, STRIP_CCT_MAX);
   }
   markSave();
@@ -517,12 +514,12 @@ void modeOutput(float* bri, float* cct) {
     const float cctPeriod = fast ? 12.0f : 54.0f;
     const float briWave = 0.5f + 0.5f * sinf(2.0f * PI * t / briPeriod);
     const float cctWave = 0.5f + 0.5f * sinf(2.0f * PI * t / cctPeriod);
-    *bri = 700.0f + 1400.0f * briWave;
+    *bri = 2801.0f + 5601.0f * briWave;
     *cct = 3100.0f + 1100.0f * cctWave;
   } else {
     const float period = fast ? 5.0f : 28.0f;
     const float wave = 0.5f + 0.5f * sinf(2.0f * PI * t / period);
-    *bri = 280.0f + 1500.0f * wave;
+    *bri = 1120.0f + 6001.0f * wave;
     *cct = 3000.0f;
   }
 }
@@ -531,7 +528,7 @@ void applyManualTargets() {
   float bri = lampBri;
   float cct = lampCct;
   modeOutput(&bri, &cct);
-  outBri = (uint16_t)lroundf(bri);
+  outBri = bri;
   outCct = (uint16_t)lroundf(cct);
   float ww = 0;
   float cw = 0;
@@ -557,7 +554,7 @@ bool alarmCommand(const Alarm& a, struct tm& now, float* ww, float* cw, float* b
 
     const float progress = rampProgress(offset, a.rampUp, a.curve);
     if (progress <= 0) continue;
-    const float bri = progress * (float)a.bri;
+    const float bri = (float)BRI_MIN + progress * ((float)a.bri - (float)BRI_MIN);
     const float cct = (offset < 0) ? cctAtProgress(progress, a.cct) : (float)a.cct;
     float alarmWw = 0;
     float alarmCw = 0;
@@ -622,7 +619,7 @@ void tickDawn() {
     } else {
       const float left = 1.0f - (float)elapsed / (float)OFF_FADE_MS;
       setChannelTargets(offFadeWw * left, offFadeCw * left);
-      outBri = (uint16_t)lroundf((offFadeWw + offFadeCw) * left);
+      outBri = (offFadeWw + offFadeCw) * left;
     }
     dawnActive = false;
     dawnAlarmId = 0;
@@ -664,10 +661,10 @@ void tickDawn() {
     return;
   }
 
-  outBri = active ? (uint16_t)lroundf(fminf((float)LEVEL_MAX, bestBri)) : 0;
+  outBri = active ? fminf((float)BRI_MAX, bestBri) : 0;
   if (active) {
     const float sum = ww + cw;
-    if (sum > 0.5f) {
+    if (sum > 0.0f) {
       const float mWarm = kelvinToMired((float)STRIP_CCT_MIN);
       const float mCool = kelvinToMired((float)STRIP_CCT_MAX);
       const float wwFrac = ww / sum;
@@ -682,6 +679,10 @@ void sendGzip(PGM_P data, size_t len, const char* type) {
   server.sendHeader("Content-Encoding", "gzip");
   server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, type, data, len);
+}
+
+void sendIndex() {
+  sendGzip(reinterpret_cast<PGM_P>(INDEX_HTML_GZ), INDEX_HTML_GZ_LEN, "text/html; charset=utf-8");
 }
 
 void sendPng(PGM_P data, size_t len) {
@@ -809,10 +810,7 @@ void tickWifiJoin() {
 void handleState() {
   JsonDocument doc;
   fillState(doc);
-  String json;
-  serializeJson(doc, json);
-  server.sendHeader("Cache-Control", "no-cache");
-  server.send(200, "application/json", json);
+  sendJsonDoc(doc);
 }
 
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
@@ -828,6 +826,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
   const char* kind = doc["t"] | "";
   if (strcmp(kind, "lamp") == 0) {
     setManualLamp(doc["on"] | false, doc["bri"] | lampBri, doc["cct"] | lampCct, doc["mode"] | MODE_MANUAL);
+    tickDawn();
     broadcastState();
     return;
   }
@@ -848,7 +847,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 
 void handleNotFound() {
   if (server.method() == HTTP_GET) {
-    sendGzip(reinterpret_cast<PGM_P>(INDEX_HTML_GZ), INDEX_HTML_GZ_LEN, "text/html; charset=utf-8");
+    sendIndex();
     return;
   }
   server.send(404, "text/plain", "Not found");
@@ -869,10 +868,21 @@ void setup() {
   prefs.begin("aube", false);
   loadState();
   loadWifi();
-  lampCct = clampU16(lampCct, STRIP_CCT_MIN, STRIP_CCT_MAX);
-  lastSlewMs = millis();
+  lastOutMs = millis();
   writePwm(0, 0);
   tickDawn();
+  const esp_timer_create_args_t pwmArgs = {
+    .callback = &onPwmTick,
+    .arg = nullptr,
+    .dispatch_method = ESP_TIMER_TASK,
+    .name = "pwm",
+    .skip_unhandled_events = true,
+  };
+  if (esp_timer_create(&pwmArgs, &pwmTimer) == ESP_OK) {
+    esp_timer_start_periodic(pwmTimer, 1000);
+  } else {
+    Serial.println("PWM timer failed");
+  }
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.setHostname("aube");
@@ -895,12 +905,8 @@ void setup() {
     Serial.println("STA failed — AP only");
   }
 
-  server.on("/", HTTP_GET, []() {
-    sendGzip(reinterpret_cast<PGM_P>(INDEX_HTML_GZ), INDEX_HTML_GZ_LEN, "text/html; charset=utf-8");
-  });
-  server.on("/index.html", HTTP_GET, []() {
-    sendGzip(reinterpret_cast<PGM_P>(INDEX_HTML_GZ), INDEX_HTML_GZ_LEN, "text/html; charset=utf-8");
-  });
+  server.on("/", HTTP_GET, sendIndex);
+  server.on("/index.html", HTTP_GET, sendIndex);
   server.on("/style.css", HTTP_GET, []() {
     sendGzip(reinterpret_cast<PGM_P>(STYLE_CSS_GZ), STYLE_CSS_GZ_LEN, "text/css; charset=utf-8");
   });
@@ -1004,9 +1010,10 @@ void loop() {
     lastDawnMs = nowMs;
     tickDawn();
   }
-  if (nowMs - lastSlewMs >= 8) {
+  if (nowMs - lastOutMs >= 8) {
+    lastOutMs = nowMs;
     if (lampOn && dynamicMode(lampMode) && !offFading) applyManualTargets();
-    slewOutputs();
+    if (pwmTimer == nullptr) slewOutputs();
   }
   static uint32_t lastDawnBroadcastMs = 0;
   const bool liveMode = lampOn && dynamicMode(lampMode);

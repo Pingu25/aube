@@ -1,15 +1,15 @@
 /* Interface Aube.
    Le téléphone parle au ESP32 par WebSocket. Le firmware reste la source de vérité. */
 
-const BRI_MAX = 4095;
-const DAY_KEYS = ["L", "M", "Me", "J", "V", "S", "D"];
+let BRI_MIN = 75;
+let BRI_MAX = 16383;
+const SLIDER_MAX = 2000;
 const DAY_FROM_JS = ["D", "L", "M", "Me", "J", "V", "S"];
 const PARIS = { lat: 48.8566, lon: 2.3522 };
 
 const I18N = {
   fr: {
     nextDawn: "Prochaine alarme",
-    noAlarm: "Aucune alarme active",
     openNext: "Ouvrir la prochaine aube",
     brightness: "Intensité",
     temp: "Temp.",
@@ -31,8 +31,6 @@ const I18N = {
     themeAuto: "Auto",
     themeLight: "Clair",
     themeDark: "Sombre",
-    briScale: "Échelle intensité",
-    briScaleHint: "1,0 = linéaire. Plus haut = plus de course en basse lumière.",
     timezone: "Fuseau",
     refresh: "Actualiser",
     clockDrift: "Heure non synchronisée",
@@ -52,9 +50,6 @@ const I18N = {
     close: "Fermer",
     linear: "Linéaire",
     dawnNow: "Aube en cours",
-    running: "En cours",
-    sunrise: "Lever",
-    sunset: "Coucher",
     alarm: "Alarme",
     weekdays: "Lun–Ven",
     weekend: "Sam–Dim",
@@ -64,7 +59,6 @@ const I18N = {
   },
   en: {
     nextDawn: "Next alarm",
-    noAlarm: "No alarm on",
     openNext: "Open the next dawn",
     brightness: "Brightness",
     temp: "Temp.",
@@ -86,8 +80,6 @@ const I18N = {
     themeAuto: "Auto",
     themeLight: "Light",
     themeDark: "Dark",
-    briScale: "Brightness scale",
-    briScaleHint: "1.0 = linear. Higher = more travel at low light.",
     timezone: "Zone",
     refresh: "Refresh",
     clockDrift: "Time not synchronized",
@@ -107,9 +99,6 @@ const I18N = {
     close: "Close",
     linear: "Linear",
     dawnNow: "Dawn running",
-    running: "Running",
-    sunrise: "Sunrise",
-    sunset: "Sunset",
     alarm: "Alarm",
     weekdays: "Mon–Fri",
     weekend: "Sat–Sun",
@@ -119,7 +108,6 @@ const I18N = {
   },
   de: {
     nextDawn: "Nächster Alarm",
-    noAlarm: "Kein Alarm aktiv",
     openNext: "Nächste Dämmerung öffnen",
     brightness: "Helligkeit",
     temp: "Temp.",
@@ -141,8 +129,6 @@ const I18N = {
     themeAuto: "Auto",
     themeLight: "Hell",
     themeDark: "Dunkel",
-    briScale: "Helligkeitsskala",
-    briScaleHint: "1,0 = linear. Höher = mehr Weg bei wenig Licht.",
     timezone: "Zone",
     refresh: "Aktualisieren",
     clockDrift: "Uhrzeit nicht synchronisiert",
@@ -162,9 +148,6 @@ const I18N = {
     close: "Schließen",
     linear: "Linear",
     dawnNow: "Dämmerung läuft",
-    running: "Läuft",
-    sunrise: "Aufgang",
-    sunset: "Untergang",
     alarm: "Alarm",
     weekdays: "Mo–Fr",
     weekend: "Sa–So",
@@ -199,7 +182,7 @@ const curveCtx = sheetCurve.getContext("2d");
 const offEnabled = document.getElementById("offEnabled");
 const offTime = document.getElementById("offTime");
 
-const lamp = { on: false, bri: 0.42, cct: 3200, mode: 0 };
+const lamp = { on: false, bri: 1836, cct: 3200, mode: 0 };
 let alarms = [];
 let nextId = 1;
 let dawnActive = false;
@@ -208,11 +191,9 @@ let lampViewBri = 0;
 let lampViewCct = 3200;
 let applyingRemote = false;
 let socket = null;
-let lampTimer = 0;
 let alarmsTimer = 0;
 let offTimer = 0;
 let editingId = null;
-let briScale = 1.6;
 let lang = "fr";
 let deviceMs = 0;
 let deviceSync = 0;
@@ -223,8 +204,6 @@ let curveDrag = null;
 let timeAtCenter = 7 * 60;
 let displayMin = 7 * 60;
 let panLastX = 0;
-let panVelMin = 0;
-let panCoastRaf = 0;
 
 function t(key) {
   return I18N[lang][key] || I18N.fr[key] || key;
@@ -242,26 +221,33 @@ function formatExp(value) {
 }
 
 function formatBri(level) {
-  return ((Number(level) / BRI_MAX) * 100).toFixed(1) + "%";
+  const pct = (briLevelToSlider(level) / SLIDER_MAX) * 100;
+  return pct.toFixed(1) + "%";
 }
 
-function briSliderToLevel(pos, allowZero) {
-  const p = Number(pos);
-  if (allowZero && p <= 0) return 0;
-  const x = Math.min(1, Math.max(0, p / BRI_MAX));
-  if (x <= 0) return allowZero ? 0 : 1;
-  return Math.max(1, Math.round(BRI_MAX * Math.pow(x, briScale)));
+function briFrac(level) {
+  return Math.min(1, Math.max(0, Number(level) / BRI_MAX));
 }
 
-function briLevelToSlider(level, allowZero) {
-  const lv = Number(level);
-  if (allowZero && lv <= 0) return 0;
-  const clamped = Math.min(BRI_MAX, Math.max(1, lv));
-  return Math.max(1, Math.round(Math.pow(clamped / BRI_MAX, 1 / briScale) * BRI_MAX));
+/* 0 % = BRI_MIN allumé, 100 % = BRI_MAX. Courbe log pour garder des pas fins en basse lumière. */
+function briSliderToLevel(pos) {
+  const x = Math.min(1, Math.max(0, Number(pos) / SLIDER_MAX));
+  if (x <= 0) return BRI_MIN;
+  if (x >= 1) return BRI_MAX;
+  return BRI_MIN * Math.pow(BRI_MAX / BRI_MIN, x);
+}
+
+function briLevelToSlider(level) {
+  const lv = Math.min(BRI_MAX, Math.max(BRI_MIN, Number(level) || BRI_MIN));
+  if (lv <= BRI_MIN) return 0;
+  if (lv >= BRI_MAX) return SLIDER_MAX;
+  return Math.round((Math.log(lv / BRI_MIN) / Math.log(BRI_MAX / BRI_MIN)) * SLIDER_MAX);
 }
 
 function alarmBriLevel(value) {
-  return Math.max(1, Math.min(BRI_MAX, Math.round(Number(value) || 1895)));
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 7581;
+  return Math.max(BRI_MIN, Math.min(BRI_MAX, n));
 }
 
 function applyLanguage(next) {
@@ -283,7 +269,6 @@ function applyLanguage(next) {
   document.querySelectorAll("#dayPills .day-pill").forEach((pill) => {
     pill.textContent = I18N[lang].pills[pill.dataset.day];
   });
-  syncBriScaleUi();
   renderAlarms();
   updateNextDawn();
   paintClock();
@@ -318,7 +303,7 @@ function colorFromKelvin(k) {
 function syncGradientColors() {
   const cctNow = lamp.on ? lamp.cct : lampViewCct;
   const x = Math.min(1, Math.max(0, (cctNow - 3000) / 3000));
-  const i = lamp.on ? lamp.bri : lampViewBri;
+  const i = lamp.on ? briFrac(lamp.bri) : briFrac(lampViewBri);
   const colors = [
     ["--color1", [lerp(255, 80, x), lerp(130, 170, x), lerp(40, 255, x)]],
     ["--color2", [lerp(255, 120, x), lerp(80, 140, x), lerp(30, 255, x)]],
@@ -341,26 +326,6 @@ function syncGradientColors() {
   phone.classList.toggle("is-off", !(lamp.on || lampViewBri > 0));
 }
 
-function syncBriScaleUi() {
-  const input = document.getElementById("briScale");
-  if (input) input.value = String(Math.round(briScale * 10));
-  document.getElementById("briScaleVal").textContent = formatExp(briScale);
-  document.getElementById("briScaleHint").textContent = t("briScaleHint");
-}
-
-function applyBriScale(next, persist) {
-  const homeLevel = briSliderToLevel(bri.value, true);
-  const sheetLevel = briSliderToLevel(sheetBri.value, false);
-  briScale = Math.min(2.2, Math.max(1, next));
-  if (persist) localStorage.setItem("aube-bri-scale", String(briScale));
-  syncBriScaleUi();
-  bri.value = String(briLevelToSlider(homeLevel, true));
-  briVal.textContent = formatBri(homeLevel);
-  sheetBri.value = String(briLevelToSlider(sheetLevel, false));
-  sheetBriVal.textContent = formatBri(sheetLevel);
-  if (sheet.classList.contains("open")) drawSheetCurve();
-}
-
 function sendJson(payload) {
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(payload));
@@ -372,16 +337,10 @@ function pushLamp() {
   sendJson({
     t: "lamp",
     on: lamp.on,
-    bri: Math.round(lamp.bri * BRI_MAX),
+    bri: lamp.bri,
     cct: lamp.cct,
     mode: lamp.mode || 0,
   });
-}
-
-function scheduleLampPush() {
-  if (applyingRemote) return;
-  clearTimeout(lampTimer);
-  lampTimer = setTimeout(pushLamp, 30);
 }
 
 function pushAlarms() {
@@ -414,14 +373,13 @@ function applyPowerUi() {
 function pullControls() {
   if (sliderScrollLocked(bri) || sliderScrollLocked(cct)) return;
   lamp.mode = 0;
-  const level = briSliderToLevel(bri.value, true);
-  lamp.bri = level / BRI_MAX;
+  lamp.bri = briSliderToLevel(bri.value);
   lamp.cct = Number(cct.value);
-  briVal.textContent = formatBri(level);
+  briVal.textContent = formatBri(lamp.bri);
   cctVal.textContent = cct.value + " K";
   applyPowerUi();
   syncGradientColors();
-  scheduleLampPush();
+  pushLamp();
 }
 
 function showView(view) {
@@ -621,21 +579,21 @@ function applyRemoteState(data) {
     deviceMs = 0;
     lampHasTime = false;
   }
+  if (Number.isFinite(Number(data.briMin))) BRI_MIN = Number(data.briMin);
+  if (Number.isFinite(Number(data.briMax))) BRI_MAX = Number(data.briMax);
   dawnActive = !!data.dawn;
   dawnAlarmId = Number(data.dawnId || 0);
-  lampViewBri = dawnActive && !data.lamp?.on ? Number(data.outBri || 0) / BRI_MAX : 0;
+  lampViewBri = dawnActive && !data.lamp?.on ? Number(data.outBri || 0) : 0;
   lampViewCct = Number(data.outCct || data.lamp?.cct || 3200);
   if (data.lamp) {
     lamp.on = !!data.lamp.on;
     lamp.mode = Number(data.lamp.mode || 0);
     const live = lamp.on && lamp.mode >= 4;
-    const shownBri = live ? Number(data.outBri || data.lamp.bri || 0) : Number(data.lamp.bri || 0);
-    const shownCct = live ? Number(data.outCct || data.lamp.cct || 3200) : Number(data.lamp.cct || 3200);
-    lamp.bri = shownBri / BRI_MAX;
-    lamp.cct = shownCct;
-    bri.value = String(briLevelToSlider(Math.round(lamp.bri * BRI_MAX), true));
+    lamp.bri = live ? Number(data.outBri || data.lamp.bri || BRI_MIN) : Number(data.lamp.bri || BRI_MIN);
+    lamp.cct = live ? Number(data.outCct || data.lamp.cct || 3200) : Number(data.lamp.cct || 3200);
+    bri.value = String(briLevelToSlider(lamp.bri));
     cct.value = String(lamp.cct);
-    briVal.textContent = formatBri(Math.round(lamp.bri * BRI_MAX));
+    briVal.textContent = formatBri(lamp.bri);
     cctVal.textContent = lamp.cct + " K";
     applyPowerUi();
     syncGradientColors();
@@ -701,22 +659,6 @@ function cssVar(name, fallback) {
   return getComputedStyle(root).getPropertyValue(name).trim() || fallback;
 }
 
-function parseRgb(raw, fallback) {
-  const parts = String(raw || "").split(",").map((x) => Number(x.trim()));
-  if (parts.length >= 3 && parts.every((n) => Number.isFinite(n))) {
-    return { r: parts[0], g: parts[1], b: parts[2] };
-  }
-  return fallback;
-}
-
-function mixRgb(a, b, x) {
-  return {
-    r: Math.round(a.r + (b.r - a.r) * x),
-    g: Math.round(a.g + (b.g - a.g) * x),
-    b: Math.round(a.b + (b.b - a.b) * x),
-  };
-}
-
 function placeCurveLabels(startPct, peakPct, endPct, start, peak, end) {
   const startEl = document.getElementById("curveLabelStart");
   const peakEl = document.getElementById("curveLabelPeak");
@@ -747,7 +689,7 @@ function drawSheetCurve() {
   const rise = Math.min(30, Math.max(1, Number(sheetRampUp.value)));
   const hold = Math.min(30, Math.max(1, Number(sheetHold.value)));
   const curveTenths = Math.min(60, Math.max(10, Number(sheetCurveExp.value) || 50));
-  const briTarget = briSliderToLevel(sheetBri.value, false) / BRI_MAX;
+  const briTarget = briFrac(briSliderToLevel(sheetBri.value));
   const leftBound = -45;
   const span = 90;
   const start = minutesToHm(wrapDayMin(displayMin - rise));
@@ -767,7 +709,6 @@ function drawSheetCurve() {
   const pad = { l: 10, r: 10, t: 14, b: 12 };
   const w = cssW - pad.l - pad.r;
   const ht = cssH - pad.t - pad.b;
-  const bg = parseRgb(cssVar("--curve-bg"), { r: 247, g: 250, b: 252 });
   const lampColor = colorFromKelvin(Number(sheetCct.value));
   const xAt = (offset) => pad.l + ((offset - leftBound) / span) * w;
 
@@ -836,16 +777,9 @@ function localCurveXY(event) {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
-function stopPanCoast() {
-  if (panCoastRaf) cancelAnimationFrame(panCoastRaf);
-  panCoastRaf = 0;
-}
-
 function settleTime() {
-  stopPanCoast();
   timeAtCenter = wrapDayMin(Math.round(timeAtCenter));
   displayMin = timeAtCenter;
-  panVelMin = 0;
   writeSheetTime(displayMin);
 }
 
@@ -862,8 +796,8 @@ function applyCurveDrag(x, y) {
   }
   if (curveDrag === "peak") {
     const yNorm = 1 - (y - curveGeom.pad.t) / curveGeom.ht;
-    const level = Math.max(1, Math.round(Math.min(1, Math.max(0, yNorm)) * BRI_MAX));
-    sheetBri.value = String(briLevelToSlider(level, false));
+    const level = briSliderToLevel(Math.min(1, Math.max(0, yNorm)) * SLIDER_MAX);
+    sheetBri.value = String(briLevelToSlider(level));
     sheetBriVal.textContent = formatBri(level);
     drawSheetCurve();
     return;
@@ -994,7 +928,7 @@ function fillSheet(alarm) {
   document.getElementById("holdVal").textContent = alarm.hold + "′";
   sheetCurveExp.value = String(alarm.curve || 50);
   document.getElementById("curveVal").textContent = formatCurve(sheetCurveExp.value);
-  sheetBri.value = String(briLevelToSlider(alarmBriLevel(alarm.bri), false));
+  sheetBri.value = String(briLevelToSlider(alarmBriLevel(alarm.bri)));
   sheetBriVal.textContent = formatBri(alarmBriLevel(alarm.bri));
   sheetCct.value = alarm.cct;
   sheetCctVal.textContent = alarm.cct + " K";
@@ -1003,7 +937,7 @@ function fillSheet(alarm) {
 
 function openSheetCreate() {
   editingId = null;
-  fillSheet({ name: "", time: "07:00", on: true, days: ["L", "M", "Me", "J", "V"], rampUp: 30, hold: 15, curve: 50, bri: 1895, cct: 3200 });
+  fillSheet({ name: "", time: "07:00", on: true, days: ["L", "M", "Me", "J", "V"], rampUp: 30, hold: 15, curve: 50, bri: 7581, cct: 3200 });
   document.getElementById("btnSaveAlarm").textContent = t("add");
   document.getElementById("btnDeleteAlarm").hidden = true;
   sheet.classList.add("open");
@@ -1022,7 +956,6 @@ function openSheetEdit(id) {
 }
 
 function closeSheet() {
-  stopPanCoast();
   curveDrag = null;
   const panel = document.getElementById("alarmSheetPanel");
   panel.classList.remove("is-dragging");
@@ -1073,10 +1006,6 @@ function bindUi() {
     const btn = event.target.closest("[data-lang]");
     if (btn) applyLanguage(btn.dataset.lang);
   });
-  document.getElementById("briScale").addEventListener("input", (event) => {
-    if (sliderScrollLocked(event.target)) return;
-    applyBriScale(Number(event.target.value) / 10, true);
-  });
   bri.addEventListener("input", pullControls);
   cct.addEventListener("input", pullControls);
   btnPower.addEventListener("click", () => {
@@ -1120,7 +1049,7 @@ function bindUi() {
   });
   sheetBri.addEventListener("input", () => {
     if (sliderScrollLocked(sheetBri)) return;
-    sheetBriVal.textContent = formatBri(briSliderToLevel(sheetBri.value, false));
+    sheetBriVal.textContent = formatBri(briSliderToLevel(sheetBri.value));
     drawSheetCurve();
   });
   sheetCct.addEventListener("input", () => {
@@ -1140,7 +1069,7 @@ function bindUi() {
       rampUp: Number(sheetRampUp.value),
       hold: Number(sheetHold.value),
       curve: Number(sheetCurveExp.value),
-      bri: briSliderToLevel(sheetBri.value, false),
+      bri: briSliderToLevel(sheetBri.value),
       cct: Number(sheetCct.value),
       on: document.getElementById("sheetEnabled").checked,
     };
@@ -1214,22 +1143,17 @@ function restoreRangeAfterScroll(input, gesture) {
     lamp.cct = gesture.lampCct;
     bri.value = gesture.briValue;
     cct.value = gesture.cctValue;
-    const level = briSliderToLevel(bri.value, true);
-    briVal.textContent = formatBri(level);
+    briVal.textContent = formatBri(lamp.bri);
     cctVal.textContent = cct.value + " K";
     applyPowerUi();
     syncGradientColors();
-    if (gesture.changed) scheduleLampPush();
-    return;
-  }
-  if (input.id === "briScale") {
-    applyBriScale(Number(input.value) / 10, true);
+    if (gesture.changed) pushLamp();
     return;
   }
   if (input === sheetRampUp) document.getElementById("rampUpVal").textContent = input.value + "′";
   if (input === sheetHold) document.getElementById("holdVal").textContent = input.value + "′";
   if (input === sheetCurveExp) document.getElementById("curveVal").textContent = formatCurve(input.value);
-  if (input === sheetBri) sheetBriVal.textContent = formatBri(briSliderToLevel(input.value, false));
+  if (input === sheetBri) sheetBriVal.textContent = formatBri(briSliderToLevel(input.value));
   if (input === sheetCct) sheetCctVal.textContent = input.value + " K";
   if (sheet.classList.contains("open")) drawSheetCurve();
 }
@@ -1453,13 +1377,8 @@ function bindSheetDismiss() {
 }
 
 function boot() {
-  const storedScale = Number(localStorage.getItem("aube-bri-scale"));
-  briScale = Number.isFinite(storedScale) ? Math.min(2.2, Math.max(1, storedScale)) : 1.6;
   lang = localStorage.getItem("aube-lang") || "fr";
   applyTheme(getThemePref());
-  applyBriScale(briScale, false);
-  bri.value = String(briLevelToSlider(Number(bri.value), true));
-  sheetBri.value = String(briLevelToSlider(Number(sheetBri.value), false));
   bindUi();
   bindRangeScroll();
   bindTabSwipe();

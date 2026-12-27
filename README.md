@@ -11,7 +11,8 @@ Le téléphone reste sur le Wi-Fi de la maison. Pas d’application à installer
 - Alimentation 24 V
 - Deux modules MOSFET LR7843
 - GPIO3 = blanc chaud, GPIO4 = blanc froid
-- PWM autour de 1 kHz
+- PWM 14 bits à 1 kHz, dither sigma-delta d’ordre 2, lissage court de la consigne
+- Intensité allumée entre `BRI_MIN` (75) et `BRI_MAX` (16383), définis dans le firmware
 
 ## Dossiers
 
@@ -21,7 +22,7 @@ firmware/aube/       croquis Arduino
 tools/pack_gui.py    prépare les fichiers pour le firmware
 ```
 
-`firmware/aube/secrets.h` peut servir au premier démarrage. Il n’est pas dans Git. Copier `secrets.example.h` et remplir les deux lignes. Ensuite, le réseau se choisit dans Réglages : la lampe le garde en mémoire, même débranchée.
+`firmware/aube/secrets.h` sert au premier démarrage. Il n’est pas dans Git. Copier `secrets.example.h` et remplir les deux lignes. Ensuite, le réseau se choisit dans Réglages : la lampe le garde en mémoire.
 
 ## Utilisation
 
@@ -36,22 +37,17 @@ arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:nologo_esp32c3_super_mini 
 
 3. Ouvrir `http://aube.local/` ou l’adresse IP affichée au démarrage.
 
-Si le Wi-Fi de la maison est absent, le point d’accès `Aube` reste disponible, à l’adresse `http://192.168.4.1/`. Dans Réglages, rechercher les réseaux, en choisir un, saisir le mot de passe, puis connecter.
+Si le Wi-Fi de la maison est absent, le point d’accès `Aube` reste disponible à `http://192.168.4.1/`. Dans Réglages, rechercher les réseaux, en choisir un, saisir le mot de passe, puis connecter.
 
 ## Ce que fait la lampe
 
 - **Lampe** : On prend la main. Off rend la main aux alarmes.
+- **Intensité** : le curseur va de 0 % à 100 %. 0 % est la plus basse lumière utile. Off éteint vraiment la lampe.
 - **Alarmes** : montée de 1 à 30 min, maintien de 1 à 30 min. Plusieurs alarmes en même temps : le plus fort de chaque canal gagne.
 - **Courbe** : `Linéaire` monte régulièrement. Plus l’exposant est haut, plus le début reste faible.
 - **Extinction auto** : tous les jours, à l’heure choisie, fondu de 30 secondes puis lampe éteinte. Une alarme qui commence ensuite peut rallumer.
 - Les alarmes tournent dans le firmware, même téléphone fermé.
 
-L’échelle d’intensité, dans Réglages, suit le même principe : `1,0` linéaire, plus haut pour régler plus finement les basses lumières.
-
 L’heure, la date, le lever et le coucher du soleil sont sur l’accueil. Le soleil vient de [sunrise-sunset.org](https://sunrise-sunset.org). Paris par défaut, ou la position du téléphone si elle est autorisée.
 
 Langues : français, anglais, allemand.
-
-## Page de test
-
-L’ancienne page `test.html` n’existe plus. Le réglage se fait uniquement depuis l’interface Aube.
