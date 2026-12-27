@@ -1,0 +1,4 @@
+firmware/aube/secrets.h
+.DS_Store
+*.pyc
+__pycache__/
