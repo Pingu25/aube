@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include <math.h>
 #include <time.h>
+#include "esp_sntp.h"
 #include "secrets.h"
 #include "gui_gz.h"
 #include "apple_touch_icon_png.h"
@@ -13,7 +14,7 @@
 
 static const char* AP_SSID = "Aube";
 static const char* AP_PASS = "aubeaube";
-static const char* FW_VERSION = "0.6.3";
+static const char* FW_VERSION = "0.6.6";
 static const char* TZ_PARIS = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 static const char MANIFEST[] PROGMEM =
@@ -86,6 +87,22 @@ static Alarm alarms[MAX_ALARMS];
 static uint8_t alarmCount = 0;
 static uint8_t nextAlarmId = 1;
 static bool timeReady = false;
+static bool ntpSynced = false;
+static bool ntpStarted = false;
+static bool staWasConnected = false;
+static volatile bool ntpPulse = false;
+static uint32_t lastNtpOkMs = 0;
+static uint32_t lastWifiRetryMs = 0;
+static const uint32_t NTP_SYNC_INTERVAL_MS = 60000;
+static const uint32_t NTP_STALE_MS = 150000;
+static String wifiSsid;
+static String wifiPass;
+static bool wifiScanActive = false;
+static bool wifiJoinPending = false;
+static String pendingSsid;
+static String pendingPass;
+static uint32_t wifiJoinStartMs = 0;
+static const char* wifiJoinStatus = "idle";
 static bool dawnActive = false;
 static uint8_t dawnAlarmId = 0;
 static uint16_t outBri = 0;
@@ -344,8 +361,10 @@ void loadState() {
 void fillState(JsonDocument& doc) {
   doc["t"] = "state";
   doc["fw"] = FW_VERSION;
-  doc["wifi"] = WIFI_SSID;
+  doc["wifi"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : wifiSsid;
+  doc["wifiOn"] = WiFi.status() == WL_CONNECTED;
   doc["timeReady"] = timeReady;
+  doc["ntp"] = ntpSynced;
   JsonObject lamp = doc["lamp"].to<JsonObject>();
   lamp["on"] = lampOn;
   lamp["bri"] = lampBri;
@@ -670,6 +689,123 @@ void sendPng(PGM_P data, size_t len) {
   server.send_P(200, "image/png", data, len);
 }
 
+void loadWifi() {
+  wifiSsid = prefs.getString("wifiSsid", "");
+  wifiPass = prefs.getString("wifiPass", "");
+  if (wifiSsid.isEmpty()) {
+    wifiSsid = WIFI_SSID;
+    wifiPass = WIFI_PASS;
+    prefs.putString("wifiSsid", wifiSsid);
+    prefs.putString("wifiPass", wifiPass);
+  }
+}
+
+void sendJsonDoc(JsonDocument& doc) {
+  String json;
+  serializeJson(doc, json);
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send(200, "application/json", json);
+}
+
+void handleWifiScanStart() {
+  if (!wifiScanActive) {
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true);
+    wifiScanActive = true;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  sendJsonDoc(doc);
+}
+
+void handleWifiScanGet() {
+  JsonDocument doc;
+  const int found = WiFi.scanComplete();
+  if (wifiScanActive && found == WIFI_SCAN_RUNNING) {
+    doc["done"] = false;
+    sendJsonDoc(doc);
+    return;
+  }
+
+  doc["done"] = true;
+  JsonArray networks = doc["networks"].to<JsonArray>();
+  if (found > 0) {
+    for (int i = 0; i < found; i++) {
+      const String ssid = WiFi.SSID(i);
+      if (ssid.isEmpty()) continue;
+      bool known = false;
+      for (JsonObject existing : networks) {
+        if (ssid == existing["ssid"].as<const char*>()) {
+          known = true;
+          if (WiFi.RSSI(i) > existing["rssi"].as<int>()) existing["rssi"] = WiFi.RSSI(i);
+          break;
+        }
+      }
+      if (known || networks.size() >= 20) continue;
+      JsonObject item = networks.add<JsonObject>();
+      item["ssid"] = ssid;
+      item["rssi"] = WiFi.RSSI(i);
+      item["secure"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    }
+  }
+  WiFi.scanDelete();
+  wifiScanActive = false;
+  sendJsonDoc(doc);
+}
+
+void handleWifiJoin() {
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain"))) {
+    server.send(400, "application/json", "{\"ok\":false}");
+    return;
+  }
+  String ssid = doc["ssid"] | "";
+  String pass = doc["pass"] | "";
+  ssid.trim();
+  if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 64) {
+    server.send(400, "application/json", "{\"ok\":false}");
+    return;
+  }
+  pendingSsid = ssid;
+  pendingPass = pass;
+  wifiJoinPending = true;
+  wifiJoinStartMs = millis();
+  wifiJoinStatus = "connecting";
+  WiFi.begin(pendingSsid.c_str(), pendingPass.c_str());
+  JsonDocument reply;
+  reply["ok"] = true;
+  reply["join"] = wifiJoinStatus;
+  sendJsonDoc(reply);
+}
+
+void handleWifiStatus() {
+  JsonDocument doc;
+  doc["ssid"] = wifiSsid;
+  doc["on"] = WiFi.status() == WL_CONNECTED;
+  doc["join"] = wifiJoinStatus;
+  sendJsonDoc(doc);
+}
+
+void tickWifiJoin() {
+  if (!wifiJoinPending) return;
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == pendingSsid) {
+    wifiSsid = pendingSsid;
+    wifiPass = pendingPass;
+    prefs.putString("wifiSsid", wifiSsid);
+    prefs.putString("wifiPass", wifiPass);
+    wifiJoinPending = false;
+    wifiJoinStatus = "ok";
+    staWasConnected = false;
+    broadcastState();
+    return;
+  }
+  if (millis() - wifiJoinStartMs < 15000) return;
+  wifiJoinPending = false;
+  wifiJoinStatus = "fail";
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  broadcastState();
+}
+
 void handleState() {
   JsonDocument doc;
   fillState(doc);
@@ -732,6 +868,7 @@ void setup() {
 
   prefs.begin("aube", false);
   loadState();
+  loadWifi();
   lampCct = clampU16(lampCct, STRIP_CCT_MIN, STRIP_CCT_MAX);
   lastSlewMs = millis();
   writePwm(0, 0);
@@ -742,8 +879,8 @@ void setup() {
   WiFi.softAP(AP_SSID, AP_PASS);
   Serial.printf("AP %s  IP %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("STA connecting to %s", WIFI_SSID);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  Serial.printf("STA connecting to %s", wifiSsid.c_str());
   const uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
     delay(250);
@@ -752,13 +889,8 @@ void setup() {
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("STA IP %s\n", WiFi.localIP().toString().c_str());
-    configTzTime(TZ_PARIS, "pool.ntp.org", "time.nist.gov");
-    if (MDNS.begin("aube")) {
-      MDNS.addService("http", "tcp", 80);
-      Serial.println("mDNS http://aube.local/");
-    } else {
-      Serial.println("mDNS failed");
-    }
+    startNtp();
+    startMdns();
   } else {
     Serial.println("STA failed — AP only");
   }
@@ -776,6 +908,10 @@ void setup() {
     sendGzip(reinterpret_cast<PGM_P>(APP_JS_GZ), APP_JS_GZ_LEN, "application/javascript; charset=utf-8");
   });
   server.on("/api/state", HTTP_GET, handleState);
+  server.on("/api/wifi/scan", HTTP_POST, handleWifiScanStart);
+  server.on("/api/wifi/scan", HTTP_GET, handleWifiScanGet);
+  server.on("/api/wifi", HTTP_POST, handleWifiJoin);
+  server.on("/api/wifi", HTTP_GET, handleWifiStatus);
   server.on("/manifest.webmanifest", HTTP_GET, []() {
     server.sendHeader("Cache-Control", "no-cache");
     server.send_P(200, "application/manifest+json", MANIFEST);
@@ -799,9 +935,69 @@ void setup() {
   Serial.println("WebSocket on :81");
 }
 
+void startMdns() {
+  if (MDNS.begin("aube")) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("mDNS http://aube.local/");
+  } else {
+    Serial.println("mDNS failed");
+  }
+}
+
+void onNtpSync(struct timeval*) {
+  ntpPulse = true;
+}
+
+/* NTP dès que la box répond. Sans sync récente, l'heure peut dériver. */
+void startNtp() {
+  sntp_set_time_sync_notification_cb(onNtpSync);
+  configTzTime(TZ_PARIS, "pool.ntp.org", "time.nist.gov");
+  sntp_set_sync_interval(NTP_SYNC_INTERVAL_MS);
+  ntpStarted = true;
+  staWasConnected = true;
+}
+
+void setNtpSynced(bool synced) {
+  if (ntpSynced == synced) return;
+  ntpSynced = synced;
+  broadcastState();
+}
+
+void tickNetwork() {
+  tickWifiJoin();
+  const bool sta = WiFi.status() == WL_CONNECTED;
+  if (!sta) {
+    ntpStarted = false;
+    staWasConnected = false;
+    setNtpSynced(false);
+    if (!wifiJoinPending && millis() - lastWifiRetryMs >= 15000) {
+      lastWifiRetryMs = millis();
+      WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    }
+    return;
+  }
+
+  if (!staWasConnected) {
+    Serial.printf("STA IP %s\n", WiFi.localIP().toString().c_str());
+    startNtp();
+    startMdns();
+  }
+
+  const sntp_sync_status_t sync = sntp_get_sync_status();
+  if (ntpPulse || sync == SNTP_SYNC_STATUS_COMPLETED || sync == SNTP_SYNC_STATUS_IN_PROGRESS) {
+    ntpPulse = false;
+    lastNtpOkMs = millis();
+    setNtpSynced(true);
+    return;
+  }
+
+  if (ntpSynced && millis() - lastNtpOkMs > NTP_STALE_MS) setNtpSynced(false);
+}
+
 void loop() {
   server.handleClient();
   webSocket.loop();
+  tickNetwork();
 
   const uint32_t nowMs = millis();
   if (nowMs - lastDawnMs >= 20) {

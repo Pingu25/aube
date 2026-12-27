@@ -35,6 +35,13 @@ const I18N = {
     briScaleHint: "1,0 = linéaire. Plus haut = plus de course en basse lumière.",
     timezone: "Fuseau",
     refresh: "Actualiser",
+    clockDrift: "Heure non synchronisée",
+    wifiScan: "Rechercher",
+    wifiJoin: "Connecter",
+    wifiPass: "Mot de passe",
+    wifiWait: "Connexion…",
+    wifiOk: "Connecté",
+    wifiFail: "Échec",
     navLamp: "Lampe",
     title: "Titre",
     ramp: "Montée T",
@@ -83,6 +90,13 @@ const I18N = {
     briScaleHint: "1.0 = linear. Higher = more travel at low light.",
     timezone: "Zone",
     refresh: "Refresh",
+    clockDrift: "Time not synchronized",
+    wifiScan: "Scan",
+    wifiJoin: "Connect",
+    wifiPass: "Password",
+    wifiWait: "Connecting…",
+    wifiOk: "Connected",
+    wifiFail: "Failed",
     navLamp: "Lamp",
     title: "Title",
     ramp: "Rise T",
@@ -131,6 +145,13 @@ const I18N = {
     briScaleHint: "1,0 = linear. Höher = mehr Weg bei wenig Licht.",
     timezone: "Zone",
     refresh: "Aktualisieren",
+    clockDrift: "Uhrzeit nicht synchronisiert",
+    wifiScan: "Suchen",
+    wifiJoin: "Verbinden",
+    wifiPass: "Passwort",
+    wifiWait: "Verbinde…",
+    wifiOk: "Verbunden",
+    wifiFail: "Fehler",
     navLamp: "Lampe",
     title: "Titel",
     ramp: "Anstieg T",
@@ -195,6 +216,8 @@ let briScale = 1.6;
 let lang = "fr";
 let deviceMs = 0;
 let deviceSync = 0;
+let lampNtp = false;
+let lampHasTime = false;
 let curveGeom = null;
 let curveDrag = null;
 let timeAtCenter = 7 * 60;
@@ -409,6 +432,7 @@ function showView(view) {
     panel.classList.toggle("active", panel.dataset.view === view);
   });
   if (view === "home") layoutSunCurve();
+  if (view === "settings") scanWifi();
   document.querySelector(".app-scroll").scrollTop = 0;
 }
 
@@ -504,6 +528,14 @@ function updateNextDawn() {
 }
 
 function paintClock() {
+  const sync = document.getElementById("clockSync");
+  sync.hidden = lampNtp;
+  sync.setAttribute("aria-hidden", lampNtp ? "true" : "false");
+  if (!lampHasTime) {
+    document.getElementById("clockTime").textContent = "--:--:--";
+    document.getElementById("clockDate").textContent = "—";
+    return;
+  }
   const now = nowDate();
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
@@ -580,9 +612,14 @@ function startSun() {
 function applyRemoteState(data) {
   if (!data || data.t !== "state") return;
   applyingRemote = true;
+  lampNtp = !!data.ntp;
   if (data.now) {
     deviceMs = new Date(data.now.replace(" ", "T")).getTime();
     deviceSync = Date.now();
+    lampHasTime = true;
+  } else {
+    deviceMs = 0;
+    lampHasTime = false;
   }
   dawnActive = !!data.dawn;
   dawnAlarmId = Number(data.dawnId || 0);
@@ -623,7 +660,15 @@ function applyRemoteState(data) {
     offEnabled.checked = !!data.off.on;
     offTime.value = data.off.time || "23:00";
   }
-  if (data.wifi) document.getElementById("settingsWifi").textContent = data.wifi;
+  if (data.wifi || "wifiOn" in data) {
+    const nextWifi = data.wifi || lampWifi;
+    const nextOn = data.wifiOn === true;
+    const changed = nextWifi !== lampWifi || nextOn !== lampWifiOn;
+    lampWifi = nextWifi;
+    lampWifiOn = nextOn;
+    paintWifiStatus();
+    if (changed && wifiNetworks.length) renderWifiList(wifiNetworks);
+  }
   if (data.fw) document.getElementById("settingsFw").textContent = data.fw;
   applyingRemote = false;
   paintClock();
@@ -1130,6 +1175,8 @@ function bindUi() {
   offEnabled.addEventListener("change", pushOff);
   offTime.addEventListener("change", pushOff);
   document.getElementById("btnRefresh").addEventListener("click", () => location.reload());
+  document.getElementById("btnWifiScan").addEventListener("click", scanWifi);
+  document.getElementById("btnWifiJoin").addEventListener("click", joinWifi);
 
   sheetCurve.addEventListener("pointerdown", (event) => {
     const { x, y } = localCurveXY(event);
@@ -1258,6 +1305,122 @@ function bindTabSwipe() {
   area.addEventListener("pointercancel", () => {
     tracking = false;
   });
+}
+
+let wifiScanTimer = 0;
+let pickedSsid = "";
+let pickedSecure = true;
+let lampWifi = "";
+let lampWifiOn = false;
+let wifiNetworks = [];
+
+const WIFI_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.2 6.4 11.4 12.8 4.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const WIFI_LOCK = '<svg viewBox="0 0 12 14" aria-hidden="true"><rect x="1.5" y="6" width="9" height="6.5" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3.6 6V4.3a2.4 2.4 0 0 1 4.8 0V6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
+function paintWifiStatus() {
+  document.getElementById("settingsWifi").textContent = lampWifiOn ? lampWifi : "—";
+  document.getElementById("wifiNow").classList.toggle("is-on", lampWifiOn);
+}
+
+function wifiLevel(rssi) {
+  const value = Number(rssi);
+  if (value >= -55) return 3;
+  if (value >= -67) return 2;
+  return 1;
+}
+
+function renderWifiList(networks) {
+  wifiNetworks = networks.slice().sort((a, b) => {
+    const currentA = lampWifiOn && a.ssid === lampWifi;
+    const currentB = lampWifiOn && b.ssid === lampWifi;
+    if (currentA !== currentB) return currentA ? -1 : 1;
+    return Number(b.rssi || -999) - Number(a.rssi || -999);
+  });
+  const list = document.getElementById("wifiList");
+  list.innerHTML = "";
+  wifiNetworks.forEach((network) => {
+    const current = lampWifiOn && network.ssid === lampWifi;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "wifi-item" + (current ? " current" : "");
+    btn.innerHTML = `<span class="wifi-mark">${current ? WIFI_CHECK : ""}</span><span class="wifi-name">${escapeHtml(network.ssid)}</span>${network.secure ? `<span class="wifi-lock">${WIFI_LOCK}</span>` : ""}<span class="wifi-bars" data-level="${wifiLevel(network.rssi)}" aria-hidden="true"><i></i><i></i><i></i></span>`;
+    btn.addEventListener("click", () => {
+      pickedSsid = network.ssid;
+      pickedSecure = !!network.secure;
+      document.getElementById("wifiPicked").textContent = network.ssid;
+      document.getElementById("wifiPass").hidden = !pickedSecure;
+      document.getElementById("wifiPass").value = "";
+      document.getElementById("wifiStatus").textContent = "";
+      document.getElementById("wifiStatus").className = "wifi-join-status";
+      document.getElementById("wifiJoin").hidden = false;
+    });
+    list.appendChild(btn);
+  });
+}
+
+async function pollWifiScan() {
+  const data = await fetch("/api/wifi/scan").then((res) => res.json());
+  if (!data.done) {
+    wifiScanTimer = setTimeout(() => pollWifiScan().catch(() => {}), 400);
+    return;
+  }
+  renderWifiList(Array.isArray(data.networks) ? data.networks : []);
+}
+
+async function scanWifi() {
+  clearTimeout(wifiScanTimer);
+  document.getElementById("wifiJoin").hidden = true;
+  try {
+    await fetch("/api/wifi/scan", { method: "POST" });
+    await pollWifiScan();
+  } catch (_) {}
+}
+
+async function joinWifi() {
+  if (!pickedSsid) return;
+  const status = document.getElementById("wifiStatus");
+  status.className = "wifi-join-status";
+  status.textContent = t("wifiWait");
+  try {
+    await fetch("/api/wifi", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ssid: pickedSsid, pass: pickedSecure ? document.getElementById("wifiPass").value : "" }),
+    });
+  } catch (_) {
+    status.className = "wifi-join-status is-fail";
+    status.textContent = t("wifiFail");
+    return;
+  }
+  const started = Date.now();
+  const poll = async () => {
+    try {
+      const data = await fetch("/api/wifi").then((res) => res.json());
+      if (data.join === "ok") {
+        status.className = "wifi-join-status is-ok";
+        status.textContent = t("wifiOk");
+        lampWifi = data.ssid || pickedSsid;
+        lampWifiOn = true;
+        paintWifiStatus();
+        renderWifiList(wifiNetworks);
+        document.getElementById("wifiPass").value = "";
+        return;
+      }
+      if (data.join === "fail" || Date.now() - started > 18000) {
+        status.className = "wifi-join-status is-fail";
+        status.textContent = t("wifiFail");
+        return;
+      }
+    } catch (_) {
+      if (Date.now() - started > 18000) {
+        status.className = "wifi-join-status is-fail";
+        status.textContent = t("wifiFail");
+        return;
+      }
+    }
+    setTimeout(poll, 500);
+  };
+  poll();
 }
 
 function bindSheetDismiss() {

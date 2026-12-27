@@ -56,7 +56,18 @@
           <h1 class="brand">Aube</h1>
 
           <div class="clock-block">
-            <div class="clock-time" id="clockTime">--:--:--</div>
+            <div class="clock-line">
+              <div class="clock-time" id="clockTime">--:--:--</div>
+              <span class="clock-sync" id="clockSync" data-i18n-aria="clockDrift" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="13" r="7" />
+                  <path d="M12 10v3.2l2 1.2" />
+                  <path d="M12 3.2v1.6" />
+                  <path d="M9.2 3.2h5.6" />
+                  <path d="M18.6 7.2 20 5.8" />
+                </svg>
+              </span>
+            </div>
             <div class="clock-date" id="clockDate">—</div>
             <div class="sun-arc" aria-hidden="true">
               <svg class="sun-curve" viewBox="0 0 280 68">
@@ -174,9 +185,24 @@
               <input type="range" class="form-range plain" id="briScale" min="10" max="22" step="1" value="16" />
               <span class="settings-meta" id="briScaleHint"></span>
             </div>
-            <div class="settings-row">
-              <span>Wi‑Fi</span>
-              <span class="chip" id="settingsWifi">—</span>
+            <div class="settings-row settings-row-stack wifi-settings">
+              <div class="wifi-head">
+                <span>Wi‑Fi</span>
+                <span class="wifi-now" id="wifiNow">
+                  <svg class="wifi-now-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.2 6.4 11.4 12.8 4.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  <span id="settingsWifi">—</span>
+                </span>
+              </div>
+              <button type="button" class="wifi-text-btn" id="btnWifiScan" data-i18n="wifiScan">Rechercher</button>
+              <div class="wifi-list" id="wifiList"></div>
+              <div class="wifi-join" id="wifiJoin" hidden>
+                <span class="wifi-picked" id="wifiPicked"></span>
+                <input type="password" class="wifi-pass" id="wifiPass" data-i18n-placeholder="wifiPass" placeholder="Mot de passe" autocomplete="off" />
+                <div class="wifi-join-bar">
+                  <span class="wifi-join-status" id="wifiStatus"></span>
+                  <button type="button" class="wifi-text-btn" id="btnWifiJoin" data-i18n="wifiJoin">Connecter</button>
+                </div>
+              </div>
             </div>
             <div class="settings-row">
               <span>FW</span>

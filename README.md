@@ -21,7 +21,7 @@ firmware/aube/       croquis Arduino
 tools/pack_gui.py    prépare les fichiers pour le firmware
 ```
 
-`firmware/aube/secrets.h` contient le Wi-Fi. Il n’est pas dans Git. Copier `secrets.example.h` et remplir les deux lignes.
+`firmware/aube/secrets.h` peut servir au premier démarrage. Il n’est pas dans Git. Copier `secrets.example.h` et remplir les deux lignes. Ensuite, le réseau se choisit dans Réglages : la lampe le garde en mémoire, même débranchée.
 
 ## Utilisation
 
@@ -36,7 +36,7 @@ arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:nologo_esp32c3_super_mini 
 
 3. Ouvrir `http://aube.local/` ou l’adresse IP affichée au démarrage.
 
-Si le Wi-Fi de la maison est absent, le point d’accès `Aube` reste disponible.
+Si le Wi-Fi de la maison est absent, le point d’accès `Aube` reste disponible, à l’adresse `http://192.168.4.1/`. Dans Réglages, rechercher les réseaux, en choisir un, saisir le mot de passe, puis connecter.
 
 ## Ce que fait la lampe
 

@@ -12,6 +12,7 @@
       --accent: #e07830;
       --accent-deep: #c45e1a;
       --accent-soft: rgba(224, 120, 48, 0.1);
+      --ok: #248a3d;
       --ios-red: #ff3b30;
       --cool: #7eb8d4;
       --warm: #f0b060;
@@ -61,6 +62,7 @@
       --accent: #e8924a;
       --accent-deep: #f0a060;
       --accent-soft: rgba(232, 146, 74, 0.16);
+      --ok: #30d158;
       --ios-red: #ff453a;
       --cool: #7eb8d4;
       --warm: #f0b060;
@@ -391,6 +393,12 @@
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
     }
 
+    .clock-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
     .clock-time {
       font-family: "Outfit", system-ui, sans-serif;
       font-size: 2.15rem;
@@ -398,6 +406,20 @@
       letter-spacing: -0.04em;
       font-variant-numeric: tabular-nums;
       line-height: 1;
+    }
+
+    .clock-sync {
+      display: inline-flex;
+      opacity: 0.7;
+    }
+
+    .clock-sync[hidden] {
+      display: none;
+    }
+
+    .clock-sync svg {
+      width: 15px;
+      height: 15px;
     }
 
     .clock-date {
@@ -1076,6 +1098,168 @@
       color: var(--ink);
       box-shadow: 0 1px 4px var(--shadow-soft);
     }
+
+    .wifi-settings { gap: 8px; }
+
+    .wifi-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .wifi-now {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      color: var(--ink-soft);
+      font-size: 0.875rem;
+      font-weight: 550;
+    }
+
+    .wifi-now span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wifi-now-check {
+      display: none;
+      width: 14px;
+      height: 14px;
+      flex: none;
+    }
+
+    .wifi-now.is-on {
+      color: var(--ok);
+    }
+
+    .wifi-now.is-on .wifi-now-check { display: block; }
+
+    .wifi-text-btn {
+      align-self: flex-end;
+      border: none;
+      background: none;
+      padding: 0;
+      color: var(--accent-deep);
+      font-size: 0.8125rem;
+      font-weight: 600;
+    }
+
+    .wifi-list {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: 12px;
+      background: var(--surface-muted);
+    }
+
+    .wifi-list:empty { display: none; }
+
+    .wifi-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      border: none;
+      border-radius: 0;
+      padding: 8px 10px;
+      background: transparent;
+      color: var(--ink);
+      text-align: left;
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+
+    .wifi-item + .wifi-item { border-top: 1px solid var(--line); }
+
+    .wifi-item:active { background: var(--surface-muted-strong); }
+
+    .wifi-mark {
+      width: 14px;
+      flex: none;
+      color: var(--ok);
+    }
+
+    .wifi-mark svg { display: block; width: 14px; height: 14px; }
+
+    .wifi-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wifi-item.current .wifi-name { color: var(--ok); }
+
+    .wifi-lock,
+    .wifi-bars {
+      flex: none;
+      color: var(--ink-soft);
+    }
+
+    .wifi-lock svg { display: block; width: 12px; height: 14px; }
+
+    .wifi-bars {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 13px;
+    }
+
+    .wifi-bars i {
+      width: 3px;
+      border-radius: 1px;
+      background: currentColor;
+      opacity: 0.28;
+    }
+
+    .wifi-bars i:nth-child(1) { height: 5px; }
+    .wifi-bars i:nth-child(2) { height: 9px; }
+    .wifi-bars i:nth-child(3) { height: 13px; }
+    .wifi-bars[data-level="1"] i:nth-child(1),
+    .wifi-bars[data-level="2"] i:nth-child(-n+2),
+    .wifi-bars[data-level="3"] i { opacity: 0.9; }
+
+    .wifi-join {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .wifi-join[hidden] { display: none; }
+
+    .wifi-picked {
+      color: var(--ink-soft);
+      font-size: 0.8125rem;
+    }
+
+    .wifi-pass {
+      border: none;
+      border-radius: 10px;
+      padding: 8px 10px;
+      background: var(--surface-muted);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.9rem;
+    }
+
+    .wifi-join-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wifi-join-status {
+      color: var(--ink-soft);
+      font-size: 0.8125rem;
+    }
+
+    .wifi-join-status.is-ok { color: var(--ok); }
+    .wifi-join-status.is-fail { color: var(--ios-red); }
 
     .btn-refresh {
       width: 100%;
